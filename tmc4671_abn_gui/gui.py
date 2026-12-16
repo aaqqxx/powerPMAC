@@ -200,9 +200,13 @@ class AbnGui(tk.Tk):
                 if kind == "sample":
                     self._show_sample(payload)
                 elif kind == "status":
-                    self._set_status(payload)
-                    if payload == "disconnected":
+                    # connect() calls disconnect() first, which queues
+                    # "disconnected"; only flip the button when truly idle.
+                    if payload == "disconnected" and not self._client.connected:
                         self.connect_btn.configure(text="Connect")
+                        self._set_status(payload)
+                    elif payload != "disconnected":
+                        self._set_status(payload)
                 elif kind == "error":
                     self._set_status(payload, error=True)
         except queue.Empty:

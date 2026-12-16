@@ -29,6 +29,8 @@ python3 gui.py
 ```
 
 1. Select serial port and baud (default **115200 8N1**).
+   Pseudo-terminals from `mock_device.py` often do not appear in the
+   Refresh list — type the printed `/dev/pts/N` path into **Port**.
 2. **Connect**.
 3. Leave **Continuous poll** enabled, or use **Read once**.
 
