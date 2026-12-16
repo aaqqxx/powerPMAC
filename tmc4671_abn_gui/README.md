@@ -1,12 +1,12 @@
 # TMC4671 ABN Encoder Serial GUI
 
 Host-side Python GUI that polls a serial-attached MCU for the TMC4671
-**ABN_DECODER_COUNT** (register `0x27`) value and displays it.
+**ABN_DECODER_COUNT** (register `0x27`) value and displays it as a
+**signed 24-bit** position.
 
-This `powerpmac` tree is an EPICS Power PMAC motor driver; it does **not**
-contain TMC4671 firmware or an existing UART protocol. The framing below is
-therefore an **assumed host ↔ firmware contract** and must be confirmed /
-implemented on the MCU.
+Framing matches what a serial debug assistant shows for the real device
+(raw HEX, fixed 5-byte frames). This is **not** the earlier ASCII
+`GET ABN` / `ABN <u24>` assumption.
 
 ## Requirements
 
@@ -33,12 +33,13 @@ python3 gui.py
    Refresh list — type the printed `/dev/pts/N` path into **Port**.
 2. **Connect**.
 3. Leave **Continuous poll** enabled, or use **Read once**.
+4. Optionally switch register to **0x28 ABN_DECODER_COUNT_N**.
 
 ### Offline mock device (no hardware)
 
 ```bash
 # terminal 1
-python3 mock_device.py
+python3 mock_device.py --start -5 --step 1
 # prints e.g. /dev/pts/3
 
 # terminal 2
@@ -52,79 +53,83 @@ python3 gui.py
 python3 test_protocol.py
 ```
 
-## Assumed UART protocol (needs firmware confirmation)
+## Confirmed UART protocol (serial assistant parity)
 
 | Setting | Value |
 | --- | --- |
 | UART | 8 data bits, no parity, 1 stop bit (8N1) |
 | Suggested baud | 115200 (GUI selectable) |
-| Line endings | `\n` (LF); `\r\n` accepted on RX |
+| Framing | Fixed **5-byte** raw binary / HEX |
 
 ### Registers (TMC4671 datasheet)
 
 | Address | Name | Width | Meaning |
 | --- | --- | --- | --- |
-| `0x27` | `ABN_DECODER_COUNT` | u24 | Raw ABN decoder count (modulo PPR) |
-| `0x28` | `ABN_DECODER_COUNT_N` | u24 | Count latched on N (optional) |
+| `0x27` | `ABN_DECODER_COUNT` | s24 | Raw ABN decoder count |
+| `0x28` | `ABN_DECODER_COUNT_N` | s24 | Count latched on N (optional) |
 
-The MCU is expected to SPI-read these from the TMC4671 and forward them over UART.
+### 5-byte HEX frames
 
-### ASCII framing (primary)
-
-**Host → device**
+**Host → device** (read `ABN_DECODER_COUNT`):
 
 ```text
-GET ABN\n
+SEND  27 00 00 00 00
 ```
 
-**Device → host**
+**Device → host**:
 
 ```text
-ABN <count>\n
+RECV  27 00 XX YY ZZ
 ```
 
-`<count>` is unsigned decimal or `0x`-hex, range `0 .. 0xFFFFFF`
-(bits 23:0 of `ABN_DECODER_COUNT`).
-
-Optional N-latch report:
+**Position (signed 24-bit, two's complement)** from `XX YY ZZ` (big-endian):
 
 ```text
-ABN_N <count>\n
+raw_u24 = (XX << 16) | (YY << 8) | ZZ
+if raw_u24 & 0x800000:          # bit 23 set
+    position = raw_u24 - 0x1000000
+else:
+    position = raw_u24
 ```
 
-Errors:
+Same pattern for `0x28`:
 
 ```text
-ERR <message>\n
+SEND  28 00 00 00 00
+RECV  28 00 XX YY ZZ
 ```
 
-### Binary framing (optional)
+### Serial assistant how-to
 
-```text
-SOF(0xAA) | TYPE | COUNT_LO | COUNT_MID | COUNT_HI | XOR
-```
-
-- `TYPE 0x01` = `ABN_DECODER_COUNT`
-- `TYPE 0x02` = `ABN_DECODER_COUNT_N`
-- `XOR = TYPE ^ COUNT_LO ^ COUNT_MID ^ COUNT_HI`
-- Count is little-endian u24
+1. Open the MCU UART port at the same baud as the GUI (typically 115200 8N1).
+2. Set the tool to **HEX** send/receive (not ASCII text).
+3. Send: `27 00 00 00 00`.
+4. Expect five HEX bytes back: `27 00 XX YY ZZ`.
+5. Convert `XX YY ZZ` with the signed-24 formula above — the GUI's
+   **Position (s24)** field should match that value.
+6. For N-latch (if firmware exposes it), send `28 00 00 00 00` instead.
 
 ## GUI status / errors
 
 The status line and log report:
 
 - **port open fail** — cannot open the selected device
-- **framing** — unexpected ASCII line or bad binary SOF/type
-- **checksum** — binary XOR mismatch
+- **framing** — unexpected register / flag byte or soft-resync
 - **timeout** — continuous mode with no reply for ~10 poll intervals
-- **device error** — `ERR ...` line from firmware
+- **write/read failed** — pyserial I/O errors
+
+The position panel shows:
+
+- **Position (s24)** — signed decimal (primary)
+- **Raw u24 hex / dec** — `XX YY ZZ` before sign extension
+- **RX** — last 5-byte frame as space-separated HEX
 
 ## Layout
 
 | File | Role |
 | --- | --- |
 | `gui.py` | Tkinter UI |
-| `protocol.py` | Framing + TMC4671 register constants |
+| `protocol.py` | 5-byte framing + signed 24-bit helpers |
 | `serial_client.py` | pyserial reader / poller |
 | `mock_device.py` | PTY mock MCU |
 | `test_protocol.py` | Parser unit tests |

@@ -1,4 +1,4 @@
-"""Serial port reader for TMC4671 ABN ASCII/binary frames."""
+"""Serial port reader for TMC4671 ABN 5-byte HEX UART frames."""
 
 from __future__ import annotations
 
@@ -10,13 +10,12 @@ import serial
 from serial.tools import list_ports
 
 from protocol import (
-    BinaryFrameAssembler,
-    LineAssembler,
+    FrameAssembler,
     ProtocolError,
     AbnSample,
-    SOF,
-    encode_get_abn,
-    parse_ascii_line,
+    TMC4671_ABN_DECODER_COUNT,
+    TMC4671_ABN_DECODER_COUNT_N,
+    encode_read_request,
 )
 
 StatusCallback = Callable[[str], None]
@@ -29,7 +28,7 @@ def list_serial_ports() -> list[str]:
 
 
 class AbnSerialClient:
-    """Connects to a UART, polls or listens for ABN position reports."""
+    """Connects to a UART and polls 5-byte ABN register frames."""
 
     def __init__(
         self,
@@ -46,19 +45,30 @@ class AbnSerialClient:
         self._poll_interval_s = 0.1
         self._continuous = True
         self._lock = threading.Lock()
-        self._lines = LineAssembler()
-        self._binary = BinaryFrameAssembler()
-        self._mode: Optional[str] = None  # "ascii" | "binary" | None
+        self._frames = FrameAssembler()
+        self._register = TMC4671_ABN_DECODER_COUNT
 
     @property
     def connected(self) -> bool:
         return self._ser is not None and self._ser.is_open
+
+    @property
+    def register(self) -> int:
+        return self._register
 
     def set_continuous(self, enabled: bool) -> None:
         self._continuous = enabled
 
     def set_poll_interval(self, seconds: float) -> None:
         self._poll_interval_s = max(0.02, float(seconds))
+
+    def set_register(self, register: int) -> None:
+        if register not in (
+            TMC4671_ABN_DECODER_COUNT,
+            TMC4671_ABN_DECODER_COUNT_N,
+        ):
+            raise ValueError(f"unsupported register 0x{register:02X}")
+        self._register = register
 
     def connect(self, port: str, baudrate: int, timeout: float = 0.2) -> None:
         self.disconnect()
@@ -76,9 +86,7 @@ class AbnSerialClient:
             self._ser = None
             raise ConnectionError(f"port open failed: {exc}") from exc
 
-        self._lines.reset()
-        self._binary.reset()
-        self._mode = None
+        self._frames.reset()
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="abn-serial", daemon=True)
         self._thread.start()
@@ -99,16 +107,24 @@ class AbnSerialClient:
                 self._ser = None
         self._on_status("disconnected")
 
-    def request_once(self) -> None:
-        """Send one GET ABN poll (works in continuous or on-demand mode)."""
+    def request_once(self) -> bytes:
+        """Send one 5-byte register read (``RR 00 00 00 00``). Returns the TX frame."""
+        frame = encode_read_request(self._register)
         with self._lock:
             if self._ser is None or not self._ser.is_open:
                 raise ConnectionError("not connected")
             try:
-                self._ser.write(encode_get_abn())
+                self._ser.write(frame)
                 self._ser.flush()
             except serial.SerialException as exc:
                 raise ConnectionError(f"write failed: {exc}") from exc
+        return frame
+
+    def _write_poll(self) -> None:
+        assert self._ser is not None
+        frame = encode_read_request(self._register)
+        self._ser.write(frame)
+        self._ser.flush()
 
     def _run(self) -> None:
         last_poll = 0.0
@@ -123,8 +139,7 @@ class AbnSerialClient:
                 try:
                     with self._lock:
                         if self._ser is not None and self._ser.is_open:
-                            self._ser.write(encode_get_abn())
-                            self._ser.flush()
+                            self._write_poll()
                     last_poll = now
                 except serial.SerialException as exc:
                     self._on_error(f"write failed: {exc}")
@@ -150,39 +165,11 @@ class AbnSerialClient:
         self._on_status("reader stopped")
 
     def _handle_bytes(self, data: bytes) -> None:
-        """Demux: lock onto binary after SOF, else treat as ASCII lines."""
-        for byte in data:
-            if self._mode == "binary" or (self._mode is None and byte == SOF):
-                self._mode = "binary"
-                try:
-                    samples = self._binary.feed(bytes([byte]))
-                except ProtocolError as exc:
-                    self._on_error(str(exc))
-                    self._binary.reset()
-                    self._mode = None
-                    continue
-                for sample in samples:
-                    self._on_sample(sample)
-                    self._mode = None
-                continue
-
-            # ASCII path
-            self._mode = "ascii"
-            try:
-                lines = self._lines.feed(bytes([byte]))
-            except ProtocolError as exc:
-                self._on_error(str(exc))
-                self._lines.reset()
-                self._mode = None
-                continue
-            for line in lines:
-                self._mode = None
-                if not line.strip():
-                    continue
-                try:
-                    sample = parse_ascii_line(line)
-                except ProtocolError as exc:
-                    self._on_error(str(exc))
-                    continue
-                if sample is not None:
-                    self._on_sample(sample)
+        try:
+            samples = self._frames.feed(data)
+        except ProtocolError as exc:
+            self._on_error(str(exc))
+            self._frames.reset()
+            return
+        for sample in samples:
+            self._on_sample(sample)

@@ -1,52 +1,41 @@
 """TMC4671 ABN encoder UART framing used by the host GUI.
 
-This repository has no MCU firmware that speaks this protocol yet. The framing
-below is the assumed host/device contract so firmware can match it. Values map
+Confirmed against a serial debug assistant (HEX, 5-byte frames). Values map
 to the TMC4671 register map (Analog Devices / Trinamic datasheet):
 
-  ABN_DECODER_COUNT   = 0x27  (u24, bits 23:0)  raw decoder count
-  ABN_DECODER_COUNT_N = 0x28  (u24)             count latched on N
-  ABN_DECODER_PPR     = 0x26  (u24)             pulses per revolution
+  ABN_DECODER_COUNT   = 0x27  (s24 from bits 23:0)  raw decoder count
+  ABN_DECODER_COUNT_N = 0x28  (s24)                 count latched on N
+  ABN_DECODER_PPR     = 0x26  (u24)                 pulses per revolution
 
-Primary framing is line-oriented ASCII (8N1 UART). Binary is optional.
+Primary framing (5-byte HEX / raw UART bytes)
+---------------------------------------------
+Host → device (read ABN_DECODER_COUNT)::
 
-ASCII (primary)
----------------
-Host → device (poll)::
+    27 00 00 00 00
 
-    GET ABN\\n
+Device → host::
 
-Device → host (response or unsolicited stream)::
+    27 00 XX YY ZZ
 
-    ABN <count>\\n
+Position is a **signed 24-bit** value from ``XX YY ZZ`` (big-endian):
 
-where ``<count>`` is an unsigned integer in decimal or ``0x``-prefixed hex,
-representing ``ABN_DECODER_COUNT`` bits 23:0 (range 0 .. 0xFFFFFF).
+    raw_u24 = (XX << 16) | (YY << 8) | ZZ
+    if raw_u24 & 0x800000:   # bit 23 set
+        position = raw_u24 - 0x1000000
+    else:
+        position = raw_u24
 
-Optional N-latch line::
+Same pattern for ``0x28`` (ABN_DECODER_COUNT_N) when exposed::
 
-    ABN_N <count>\\n
+    SEND  28 00 00 00 00
+    RECV  28 00 XX YY ZZ
 
-Device error line::
-
-    ERR <message>\\n
-
-Binary (optional)
------------------
-Little-endian payload, XOR checksum over type+payload::
-
-    SOF(0xAA) | TYPE | COUNT_LO | COUNT_MID | COUNT_HI | XOR
-
-  TYPE 0x01 = ABN_DECODER_COUNT
-  TYPE 0x02 = ABN_DECODER_COUNT_N
-  XOR  = TYPE ^ COUNT_LO ^ COUNT_MID ^ COUNT_HI
+This is **not** the earlier ASCII ``GET ABN`` / ``ABN <u24>`` contract.
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
-from enum import IntEnum
 from typing import Optional
 
 # TMC4671 register addresses (datasheet)
@@ -55,19 +44,14 @@ TMC4671_ABN_DECODER_PPR = 0x26
 TMC4671_ABN_DECODER_COUNT = 0x27
 TMC4671_ABN_DECODER_COUNT_N = 0x28
 
+FRAME_LEN = 5
 ABN_COUNT_MASK = 0xFFFFFF
-GET_ABN_CMD = b"GET ABN\n"
-
-SOF = 0xAA
-
-
-class BinaryMsgType(IntEnum):
-    ABN_COUNT = 0x01
-    ABN_COUNT_N = 0x02
+S24_MIN = -0x800000
+S24_MAX = 0x7FFFFF
 
 
 class ProtocolError(Exception):
-    """Framing, checksum, or value out of range."""
+    """Framing or value out of range."""
 
 
 @dataclass(frozen=True)
@@ -75,95 +59,113 @@ class AbnSample:
     """One decoded ABN position sample from the device."""
 
     count: int
+    """Signed 24-bit position (two's complement)."""
+
+    raw_u24: int
+    """Unsigned 24-bit payload before sign extension (0 .. 0xFFFFFF)."""
+
     source: str  # "ABN" or "ABN_N"
     raw: str
     register: int = TMC4671_ABN_DECODER_COUNT
+    frame: bytes = b""
 
     def __post_init__(self) -> None:
-        if not (0 <= self.count <= ABN_COUNT_MASK):
+        if not (0 <= self.raw_u24 <= ABN_COUNT_MASK):
             raise ProtocolError(
-                f"ABN count {self.count} outside u24 range 0..{ABN_COUNT_MASK}"
+                f"ABN raw_u24 {self.raw_u24} outside u24 range 0..{ABN_COUNT_MASK}"
+            )
+        if not (S24_MIN <= self.count <= S24_MAX):
+            raise ProtocolError(
+                f"ABN count {self.count} outside s24 range {S24_MIN}..{S24_MAX}"
             )
 
 
-_ABN_LINE = re.compile(
-    r"^(?P<source>ABN_N|ABN)\s+(?P<value>0[xX][0-9A-Fa-f]+|\d+)\s*$"
-)
-_ERR_LINE = re.compile(r"^ERR\s+(?P<msg>.+)$")
+def u24_to_s24(raw_u24: int) -> int:
+    """Interpret bits 23:0 as signed 24-bit two's complement."""
+    raw = raw_u24 & ABN_COUNT_MASK
+    if raw & 0x800000:
+        return raw - 0x1000000
+    return raw
 
 
-def parse_ascii_line(line: str) -> Optional[AbnSample]:
-    """Parse one ASCII response line.
+def s24_to_u24(count: int) -> int:
+    """Pack a signed 24-bit value into bits 23:0."""
+    if not (S24_MIN <= count <= S24_MAX):
+        raise ProtocolError(f"s24 value {count} out of range")
+    return count & ABN_COUNT_MASK
 
-    Returns ``None`` for blank/ignored lines.
-    Raises ``ProtocolError`` for ``ERR ...`` or malformed ABN lines.
-    """
-    text = line.strip()
-    if not text:
-        return None
 
-    err = _ERR_LINE.match(text)
-    if err:
-        raise ProtocolError(f"device error: {err.group('msg').strip()}")
-
-    match = _ABN_LINE.match(text)
-    if not match:
-        raise ProtocolError(f"framing: unexpected line {text!r}")
-
-    source = match.group("source")
-    value_s = match.group("value")
-    count = int(value_s, 0) & ABN_COUNT_MASK
-    register = (
-        TMC4671_ABN_DECODER_COUNT_N
-        if source == "ABN_N"
-        else TMC4671_ABN_DECODER_COUNT
-    )
-    return AbnSample(count=count, source=source, raw=text, register=register)
+def encode_read_request(register: int = TMC4671_ABN_DECODER_COUNT) -> bytes:
+    """Host → device: 5-byte register read request (``RR 00 00 00 00``)."""
+    reg = register & 0xFF
+    return bytes([reg, 0x00, 0x00, 0x00, 0x00])
 
 
 def encode_get_abn() -> bytes:
-    """Host poll command bytes."""
-    return GET_ABN_CMD
+    """Host poll for ABN_DECODER_COUNT (0x27)."""
+    return encode_read_request(TMC4671_ABN_DECODER_COUNT)
 
 
-def encode_binary_abn(count: int, msg_type: BinaryMsgType = BinaryMsgType.ABN_COUNT) -> bytes:
-    """Encode an optional binary ABN frame (device → host)."""
-    count &= ABN_COUNT_MASK
-    lo = count & 0xFF
-    mid = (count >> 8) & 0xFF
-    hi = (count >> 16) & 0xFF
-    t = int(msg_type) & 0xFF
-    xor = t ^ lo ^ mid ^ hi
-    return bytes([SOF, t, lo, mid, hi, xor])
+def encode_get_abn_n() -> bytes:
+    """Host poll for ABN_DECODER_COUNT_N (0x28)."""
+    return encode_read_request(TMC4671_ABN_DECODER_COUNT_N)
 
 
-def parse_binary_frame(frame: bytes) -> AbnSample:
-    """Parse a complete 6-byte binary frame."""
-    if len(frame) != 6:
-        raise ProtocolError(f"framing: binary length {len(frame)} != 6")
-    if frame[0] != SOF:
-        raise ProtocolError(f"framing: bad SOF 0x{frame[0]:02X}")
-    msg_type, lo, mid, hi, xor = frame[1], frame[2], frame[3], frame[4], frame[5]
-    expect = msg_type ^ lo ^ mid ^ hi
-    if xor != expect:
-        raise ProtocolError(
-            f"checksum: got 0x{xor:02X}, expected 0x{expect:02X}"
-        )
-    count = lo | (mid << 8) | (hi << 16)
-    if msg_type == BinaryMsgType.ABN_COUNT:
+def encode_response(
+    count: int,
+    register: int = TMC4671_ABN_DECODER_COUNT,
+) -> bytes:
+    """Device → host response frame ``RR 00 XX YY ZZ`` (signed count → XX YY ZZ)."""
+    raw = s24_to_u24(count)
+    xx = (raw >> 16) & 0xFF
+    yy = (raw >> 8) & 0xFF
+    zz = raw & 0xFF
+    return bytes([register & 0xFF, 0x00, xx, yy, zz])
+
+
+def parse_frame(frame: bytes) -> AbnSample:
+    """Parse a complete 5-byte response ``RR 00 XX YY ZZ``."""
+    if len(frame) != FRAME_LEN:
+        raise ProtocolError(f"framing: length {len(frame)} != {FRAME_LEN}")
+
+    register, flag, xx, yy, zz = frame[0], frame[1], frame[2], frame[3], frame[4]
+    if flag != 0x00:
+        raise ProtocolError(f"framing: expected byte1=0x00, got 0x{flag:02X}")
+
+    if register == TMC4671_ABN_DECODER_COUNT:
         source = "ABN"
-        register = TMC4671_ABN_DECODER_COUNT
-    elif msg_type == BinaryMsgType.ABN_COUNT_N:
+    elif register == TMC4671_ABN_DECODER_COUNT_N:
         source = "ABN_N"
-        register = TMC4671_ABN_DECODER_COUNT_N
     else:
-        raise ProtocolError(f"framing: unknown binary type 0x{msg_type:02X}")
-    raw = f"BIN {source} 0x{count:06X}"
-    return AbnSample(count=count, source=source, raw=raw, register=register)
+        raise ProtocolError(f"framing: unexpected register 0x{register:02X}")
+
+    raw_u24 = (xx << 16) | (yy << 8) | zz
+    count = u24_to_s24(raw_u24)
+    hex_bytes = " ".join(f"{b:02X}" for b in frame)
+    raw = f"{source} s24={count} u24=0x{raw_u24:06X} [{hex_bytes}]"
+    return AbnSample(
+        count=count,
+        raw_u24=raw_u24,
+        source=source,
+        raw=raw,
+        register=register,
+        frame=bytes(frame),
+    )
 
 
-class BinaryFrameAssembler:
-    """Incremental assembler for SOF-framed binary packets."""
+class FrameAssembler:
+    """Incremental assembler for fixed 5-byte HEX UART frames.
+
+    Syncs on a known register address byte (0x27 / 0x28). Soft-resyncs by
+    discarding the current byte if the next candidate looks like a register.
+    """
+
+    _SYNC = frozenset(
+        {
+            TMC4671_ABN_DECODER_COUNT,
+            TMC4671_ABN_DECODER_COUNT_N,
+        }
+    )
 
     def __init__(self) -> None:
         self._buf = bytearray()
@@ -175,40 +177,34 @@ class BinaryFrameAssembler:
         samples: list[AbnSample] = []
         for byte in data:
             if not self._buf:
-                if byte == SOF:
+                if byte in self._SYNC:
                     self._buf.append(byte)
                 continue
             self._buf.append(byte)
-            if len(self._buf) == 6:
-                try:
-                    samples.append(parse_binary_frame(bytes(self._buf)))
-                finally:
-                    self._buf.clear()
+            if len(self._buf) < FRAME_LEN:
+                continue
+            try:
+                samples.append(parse_frame(bytes(self._buf)))
+                self._buf.clear()
+            except ProtocolError:
+                # Soft-resync: drop leading byte and re-scan for sync.
+                leftover = bytes(self._buf[1:])
+                self._buf.clear()
+                samples.extend(self.feed(leftover))
         return samples
 
 
-class LineAssembler:
-    """Split a UART byte stream into newline-terminated ASCII lines."""
+def format_frame_hex(frame: bytes) -> str:
+    """Space-separated uppercase HEX, matching serial debug assistants."""
+    return " ".join(f"{b:02X}" for b in frame)
 
-    def __init__(self) -> None:
-        self._buf = bytearray()
 
-    def reset(self) -> None:
-        self._buf.clear()
-
-    def feed(self, data: bytes) -> list[str]:
-        lines: list[str] = []
-        for byte in data:
-            if byte in (0x0A,):  # LF
-                line = self._buf.decode("utf-8", errors="replace").rstrip("\r")
-                self._buf.clear()
-                lines.append(line)
-            elif byte == 0x0D:  # CR — wait for LF or treat as end
-                continue
-            else:
-                self._buf.append(byte)
-                # Guard against runaway garbage without newlines
-                if len(self._buf) > 256:
-                    self._buf.clear()
-                    raise ProtocolError("framing: line exceeded 256 bytes")
-        return lines
+def try_parse_hex_text(text: str) -> Optional[bytes]:
+    """Parse a HEX dump line like ``27 00 AB CD EF`` into bytes (len 5)."""
+    parts = text.replace(",", " ").split()
+    if len(parts) != FRAME_LEN:
+        return None
+    try:
+        return bytes(int(p, 16) for p in parts)
+    except ValueError:
+        return None
