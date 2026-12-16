@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Tkinter GUI: read TMC4671 ABN_DECODER_COUNT over UART.
+"""Tkinter GUI: read TMC4671 ABN_DECODER_COUNT over UART (5-byte HEX).
 
 Run from this directory::
 
     pip install -r requirements.txt
     python3 gui.py
 
-See README.md for the assumed serial protocol (firmware must match).
+See README.md for the confirmed serial framing (matches serial debug assistants).
 """
 
 from __future__ import annotations
@@ -19,19 +19,25 @@ from protocol import (
     TMC4671_ABN_DECODER_COUNT,
     TMC4671_ABN_DECODER_COUNT_N,
     AbnSample,
+    format_frame_hex,
 )
 from serial_client import AbnSerialClient, list_serial_ports
 
 BAUD_RATES = (9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600)
 DEFAULT_BAUD = 115200
 
+REG_CHOICES = (
+    (f"0x27 ABN_DECODER_COUNT", TMC4671_ABN_DECODER_COUNT),
+    (f"0x28 ABN_DECODER_COUNT_N", TMC4671_ABN_DECODER_COUNT_N),
+)
+
 
 class AbnGui(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("TMC4671 ABN Encoder")
-        self.geometry("640x480")
-        self.minsize(520, 400)
+        self.title("TMC4671 ABN Encoder (5-byte HEX)")
+        self.geometry("680x520")
+        self.minsize(560, 440)
 
         self._events: queue.Queue = queue.Queue()
         self._client = AbnSerialClient(
@@ -79,7 +85,7 @@ class AbnGui(tk.Tk):
         self.continuous_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             ctrl,
-            text="Continuous poll (GET ABN)",
+            text="Continuous poll (RR 00 00 00 00)",
             variable=self.continuous_var,
             command=self._on_mode_change,
         ).grid(row=0, column=0, sticky=tk.W, padx=4, pady=4)
@@ -96,34 +102,56 @@ class AbnGui(tk.Tk):
             row=0, column=4, padx=4, pady=4
         )
 
-        pos = ttk.LabelFrame(self, text="ABN encoder position (TMC4671)")
+        ttk.Label(ctrl, text="Register").grid(row=1, column=0, sticky=tk.W, padx=4, pady=4)
+        self.reg_choice_var = tk.StringVar(value=REG_CHOICES[0][0])
+        ttk.Combobox(
+            ctrl,
+            textvariable=self.reg_choice_var,
+            values=[label for label, _ in REG_CHOICES],
+            width=28,
+            state="readonly",
+        ).grid(row=1, column=1, columnspan=2, sticky=tk.W, padx=4, pady=4)
+        ttk.Button(ctrl, text="Use register", command=self._on_register_change).grid(
+            row=1, column=3, padx=4, pady=4
+        )
+
+        pos = ttk.LabelFrame(self, text="ABN position — signed 24-bit (two's complement)")
         pos.pack(fill=tk.X, **pad)
 
         self.count_var = tk.StringVar(value="—")
         self.hex_var = tk.StringVar(value="—")
+        self.u24_var = tk.StringVar(value="—")
         self.reg_var = tk.StringVar(value=f"register 0x{TMC4671_ABN_DECODER_COUNT:02X}")
         self.source_var = tk.StringVar(value="")
+        self.frame_var = tk.StringVar(value="TX/RX: —")
 
-        ttk.Label(pos, text="Count (dec)").grid(row=0, column=0, sticky=tk.W, padx=8, pady=4)
+        ttk.Label(pos, text="Position (s24)").grid(row=0, column=0, sticky=tk.W, padx=8, pady=4)
         ttk.Label(pos, textvariable=self.count_var, font=("TkFixedFont", 28, "bold")).grid(
             row=0, column=1, sticky=tk.W, padx=8, pady=4
         )
-        ttk.Label(pos, text="Count (hex)").grid(row=1, column=0, sticky=tk.W, padx=8, pady=4)
+        ttk.Label(pos, text="Raw u24 hex").grid(row=1, column=0, sticky=tk.W, padx=8, pady=4)
         ttk.Label(pos, textvariable=self.hex_var, font=("TkFixedFont", 18)).grid(
             row=1, column=1, sticky=tk.W, padx=8, pady=4
         )
+        ttk.Label(pos, text="Raw u24 dec").grid(row=2, column=0, sticky=tk.W, padx=8, pady=4)
+        ttk.Label(pos, textvariable=self.u24_var, font=("TkFixedFont", 14)).grid(
+            row=2, column=1, sticky=tk.W, padx=8, pady=4
+        )
         ttk.Label(pos, textvariable=self.reg_var).grid(
-            row=2, column=0, columnspan=2, sticky=tk.W, padx=8, pady=2
+            row=3, column=0, columnspan=2, sticky=tk.W, padx=8, pady=2
         )
         ttk.Label(pos, textvariable=self.source_var).grid(
-            row=3, column=0, columnspan=2, sticky=tk.W, padx=8, pady=2
+            row=4, column=0, columnspan=2, sticky=tk.W, padx=8, pady=2
+        )
+        ttk.Label(pos, textvariable=self.frame_var, font=("TkFixedFont", 11)).grid(
+            row=5, column=0, columnspan=2, sticky=tk.W, padx=8, pady=2
         )
 
         status = ttk.LabelFrame(self, text="Status / errors")
         status.pack(fill=tk.BOTH, expand=True, **pad)
 
         self.status_var = tk.StringVar(value="idle — select a port and Connect")
-        ttk.Label(status, textvariable=self.status_var, wraplength=580).pack(
+        ttk.Label(status, textvariable=self.status_var, wraplength=620).pack(
             anchor=tk.W, padx=8, pady=4
         )
 
@@ -131,13 +159,31 @@ class AbnGui(tk.Tk):
         self.log.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
 
         hint = (
-            "Protocol: host sends 'GET ABN\\n'; device replies 'ABN <u24>\\n' "
-            f"(ABN_DECODER_COUNT @ 0x{TMC4671_ABN_DECODER_COUNT:02X}). "
-            "See README.md."
+            "Protocol: SEND 27 00 00 00 00 → RECV 27 00 XX YY ZZ; "
+            "position = signed 24-bit from XX YY ZZ (bit23 → value − 0x1000000). "
+            "Same for 0x28. See README.md."
         )
-        ttk.Label(self, text=hint, wraplength=620, foreground="#444").pack(
+        ttk.Label(self, text=hint, wraplength=660, foreground="#444").pack(
             fill=tk.X, padx=8, pady=4
         )
+
+    def _selected_register(self) -> int:
+        label = self.reg_choice_var.get()
+        for name, reg in REG_CHOICES:
+            if name == label:
+                return reg
+        return TMC4671_ABN_DECODER_COUNT
+
+    def _on_register_change(self) -> None:
+        reg = self._selected_register()
+        self._client.set_register(reg)
+        name = (
+            "ABN_DECODER_COUNT_N"
+            if reg == TMC4671_ABN_DECODER_COUNT_N
+            else "ABN_DECODER_COUNT"
+        )
+        self.reg_var.set(f"{name} register 0x{reg:02X}")
+        self._set_status(f"polling register 0x{reg:02X}")
 
     def _refresh_ports(self) -> None:
         ports = list_serial_ports()
@@ -165,6 +211,7 @@ class AbnGui(tk.Tk):
             return
 
         self._on_mode_change()
+        self._on_register_change()
         try:
             self._client.connect(port, baud)
         except ConnectionError as exc:
@@ -187,9 +234,10 @@ class AbnGui(tk.Tk):
         if not self._client.connected:
             messagebox.showwarning("Not connected", "Connect to a serial port first.")
             return
+        self._on_register_change()
         try:
-            self._client.request_once()
-            self._set_status("poll sent: GET ABN")
+            frame = self._client.request_once()
+            self._set_status(f"poll sent: {format_frame_hex(frame)}")
         except ConnectionError as exc:
             self._set_status(str(exc), error=True)
 
@@ -216,7 +264,8 @@ class AbnGui(tk.Tk):
     def _show_sample(self, sample: AbnSample) -> None:
         self._sample_count += 1
         self.count_var.set(str(sample.count))
-        self.hex_var.set(f"0x{sample.count:06X}")
+        self.hex_var.set(f"0x{sample.raw_u24:06X}")
+        self.u24_var.set(str(sample.raw_u24))
         reg = sample.register
         name = (
             "ABN_DECODER_COUNT_N"
@@ -224,7 +273,13 @@ class AbnGui(tk.Tk):
             else "ABN_DECODER_COUNT"
         )
         self.reg_var.set(f"{name} register 0x{reg:02X}")
-        self.source_var.set(f"source={sample.source}  samples={self._sample_count}")
+        sign_note = " (negative, bit23 set)" if sample.count < 0 else ""
+        self.source_var.set(
+            f"source={sample.source}  s24={sample.count}{sign_note}  "
+            f"samples={self._sample_count}"
+        )
+        if sample.frame:
+            self.frame_var.set(f"RX: {format_frame_hex(sample.frame)}")
         self._append_log(f"OK  {sample.raw}")
         self._set_status("receiving ABN data")
 
