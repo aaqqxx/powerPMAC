@@ -16,3 +16,8 @@ powerPMACTestApp/src/O.*
 .set_*.txt
 *~
 \#*#
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
